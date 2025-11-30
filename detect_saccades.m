@@ -70,6 +70,7 @@ end
 % Exit early if no saccade candidates detected
 if isempty(s_start) || isempty(s_end)
     warning('No saccades detected.');
+    tags = table();
     return;
 end
 
