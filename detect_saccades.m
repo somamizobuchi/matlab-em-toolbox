@@ -1,4 +1,4 @@
-function [tags, options] = detect_saccades(xy, fs, ignore_tf, options)
+function [tags, v_filt, options] = detect_saccades(xy, fs, ignore_tf, options)
 %DETECT_SACCADES Detect saccadic eye movements from eye tracking data.
 %   This function identifies saccades in eye movement recordings by analyzing
 %   velocity signals and applies multiple filtering criteria to distinguish

@@ -1,173 +1,246 @@
-function [tags, options] = detect_ems(xy_deg, is_notrack, is_blink, fs, options)
-% DETECT_EMS Detect eye movement events (saccades and drift) from eye position data
+function [em, is_saccade, is_drift] = detect_ems(xy_deg, fs, ignore_tf, options)
+% DETECT_EMS  Detect and classify eye movements in a gaze position trace.
 %
-% Detects saccadic eye movements using velocity-based outlier detection with
-% morphological filtering. Also identifies drift (smooth pursuit/fixation) periods.
-% Returns all detected events in a structured table format.
+%   [em, is_saccade, is_drift] = DETECT_EMS(xy_deg, fs, ignore_tf)
+%   [em, is_saccade, is_drift] = DETECT_EMS(xy_deg, fs, ignore_tf, Name=Value)
+%
+%   Classifies each sample in a binocular gaze trace into one of four
+%   mutually exclusive categories: blink, saccade, drift, or ignored.
+%   Saccade onset and offset are located by walking outward from each
+%   speed peak until the sign of acceleration reverses. Drift segments
+%   are the residual intervals that are neither blinks, saccades, nor
+%   ignored samples.
 %
 % Inputs:
-%   xy_deg      - [2 x N] matrix of eye position in degrees (x and y coordinates)
-%   is_notrack  - [1 x N] logical vector indicating tracking loss
-%   is_blink    - [1 x N] logical vector indicating blink periods
-%   fs          - Sampling frequency in Hz (default: 1000)
-%   options     - Name-value pairs:
-%       'SGOrder'        - Savitzky-Golay filter order (default: 3)
-%       'SGFrameLen'     - Savitzky-Golay frame length (default: 31)
-%       'MorphWinSize'   - Morphological closing window size (default: 11)
-%       'MinDuration'    - Minimum saccade duration in samples (default: 20)
+%   xy_deg    - (2 x N) gaze position in degrees of visual angle.
+%                Row 1 = horizontal (x), Row 2 = vertical (y).
+%                NaN values are treated as missing and linearly interpolated
+%                before processing.
+%   fs        - Scalar sample rate in Hz.
+%   ignore_tf - (1 x N) logical mask. True samples are excluded from
+%                saccade and drift detection (e.g. stimulus off, tracking
+%                loss). Blink samples are added to this mask internally.
 %
 % Outputs:
-%   tags - Table with columns:
-%       type      - Event type: "saccade" or "drift"
-%       start_idx - Event start index
-%       end_idx   - Event end index (inclusive)
-%       info      - Struct containing event-specific metrics:
-%                   For saccades: duration, peak_speed, angle, amplitude
-%                   For drift: duration
+%   em        - Table of detected eye-movement events, sorted by start
+%                time, with columns:
+%                  start_idx  - Sample index of event onset.
+%                  end_idx    - Sample index of event offset.
+%                  event      - Event type: "blink" | "saccade" | "drift".
+%                  info       - Cell array containing a struct of
+%                               event-specific statistics (see below).
+%               Saccade info fields:  amplitude (deg), angle (rad),
+%                                     peak_speed (deg/s).
+%               Drift info fields:    duration (s), span (deg),
+%                                     curvature (1/deg, mean Menger).
+%   is_saccade - (1 x N) logical mask, true during detected saccades.
+%   is_drift   - (1 x N) logical mask, true during detected drift periods.
+%
+% Options (Name=Value pairs):
+%   lpf_fc                - Low-pass cutoff frequency (Hz) applied to the
+%                           speed signal before peak detection. Default: 30.
+%   blink_threshold       - Pupil-size threshold passed to DETECT_BLINKS.
+%                           Default: 25.
+%   saccade_min_prominence - Minimum speed-peak prominence (deg/s) required
+%                           to classify a peak as a saccade. Default: 10.
+%   saccade_max_width     - Maximum speed-peak width (samples) for saccade
+%                           detection. Default: 50.
+%   sg_pos_order / sg_pos_window  - Savitzky-Golay polynomial order and
+%                           window for position smoothing. Default: 3 / 11.
+%   sg_vel_order / sg_vel_window  - Savitzky-Golay polynomial order and
+%                           window for velocity (1st derivative).
+%                           Default: 2 / 7.
+%   sg_acc_order / sg_acc_window  - Savitzky-Golay polynomial order and
+%                           window for acceleration used to find saccade
+%                           endpoints. Default: 3 / 11.
+%   curvature_rate        - Target rate (Hz) at which drift curvature is
+%                           computed; the signal is downsampled by stride =
+%                           round(fs / curvature_rate). Default: 50.
 %
 % Example:
-%   tags = detect_ems(xy_pos, notrack, blinks, 1000);
-%   saccades = tags(tags.type == "saccade", :);
-%   drift_periods = tags(tags.type == "drift", :);
-
+%   ignore = false(1, size(xy, 2));
+%   [em, is_sac, is_dft] = detect_ems(xy, 1000, ignore, ...
+%       saccade_min_prominence=15, lpf_fc=40);
+%
+% See also: DETECT_BLINKS, SGFILTER
 arguments
-    xy_deg (2,:) double
-    is_notrack (1,:) logical
-    is_blink (1,:) logical
-    fs (1,1) double = 1000
-    options.SGOrder (1,1) double = 3
-    options.SGFrameLen (1,1) double = 31
-    options.MorphWinSize (1,1) double = 7
-    options.MinDuration (1,1) double = 20
-    options.PlotResults (1,1) logical = false
-end
-    tags = table(strings(0), [], [], {}, 'VariableNames', ["type", "start_idx", "end_idx", "info"]);
-
-    % Compute velocity using Savitzky-Golay filter (differentiation)
-    vxy = sg_filter(xy_deg, options.SGOrder, options.SGFrameLen, 1, fs);
-    
-    % Calculate 2D speed (Euclidean norm of velocity)
-    spd = vecnorm(vxy, 2, 1);
-    
-    % Mark invalid regions as NaN
-    spd(is_notrack | is_blink) = nan;
-    
-    % Apply morphological closing to smooth speed profile
-    % (dilation followed by erosion reduces noise while preserving peaks)
-    spd_closed = movmin(movmax(spd, options.MorphWinSize, 2), options.MorphWinSize, 2);
-    
-    % Detect saccades as outliers in the closed speed signal
-    % saccade_tf = isoutlier(spd_closed, "median");
-    [~, pki, pkw] = findpeaks(spd_closed, "MinPeakHeight", 10);
-
-    sacc_start = zeros(1,length(pki));
-    sacc_end = zeros(1,length(pki));
-    saccade_tf = false(1,size(spd, 2));
-    for i = 1:length(pki)
-        sacc_start(i) = max(1, pki(i) - round(pkw(i)/2));
-        sacc_end(i) = min(length(spd), pki(i) + round(pkw(i)/2));
-        saccade_tf(sacc_start(i):sacc_end(i)) = true;
-    end
-
-    if isempty(saccade_tf)
-    end
-    
-    % Convert logical vectors to start/end indices
-    % [sacc_start, sacc_end] = logical2bounds(saccade_tf);
-    invalid_tf = is_blink | is_notrack;
-    [invalid_start, invalid_end] = logical2bounds(invalid_tf);
-    
-    % Refine saccade boundaries and validate detections    
-    for si = 1:length(sacc_start)
-        start_idx = sacc_start(si);
-        % Extend start boundary backward to local speed minimum
-        if start_idx ~= 1
-            while start_idx > 1 && (spd(start_idx) - spd(start_idx-1)) > 0
-                start_idx = start_idx - 1;
-            end
-            sacc_start(si) = start_idx;
-        end
-        
-        end_idx = sacc_end(si);
-        % Extend end boundary forward to local speed minimum
-        if end_idx ~= length(spd)
-            while end_idx < length(spd) && (spd(end_idx+1) - spd(end_idx)) < 0
-                end_idx = end_idx + 1;
-            end
-            sacc_end(si) = end_idx;
-        end
-        
-        % Reject saccades below minimum duration threshold
-        if (end_idx - start_idx) < options.MinDuration
-            saccade_tf(start_idx:end_idx) = false;
-            continue;
-        end
-        
-        % Reject saccades overlapping with invalid regions (blinks/tracking loss)
-        if any(start_idx <= invalid_end & invalid_start <= end_idx)
-            invalid_tf(start_idx:end_idx) = true;
-            continue;
-        end
-        
-        % Mark refined saccade region
-        saccade_tf(start_idx:end_idx) = true;
-
-        % Add to info
-        % Temporal properties
-        info = struct();
-        info.duration = (end_idx - start_idx + 1) / fs;
-        info.peak_speed = max(spd(start_idx:end_idx));
-    
-        % Spatial properties
-        info.angle = atan2d(...
-            xy_deg(2, end_idx) - xy_deg(2, start_idx), ...
-            xy_deg(1, end_idx) - xy_deg(1, start_idx) ...
-            );
-        info.amplitude = ...
-            sqrt((xy_deg(1, end_idx) - xy_deg(1, start_idx))^2 + ...
-            (xy_deg(2, end_idx) - xy_deg(2, start_idx))^2 );
-
-        tmp = table("saccade", start_idx, end_idx, {info}, ...
-            'VariableNames', ["type", "start_idx", "end_idx", "info"]);
-        tags = cat(1, tags, tmp);
-    end
-    
-    % Identify drift periods (non-saccade, non-invalid)
-    [drift_start, drift_end] = logical2bounds(~saccade_tf & ~invalid_tf);
-    for i = 1:length(drift_start)
-        info = struct();
-        info.duration = (drift_end(i) - drift_start(i) + 1) / fs;
-        tmp = table("drift", drift_start(i), drift_end(i), {info}, ...
-            'VariableNames', ["type", "start_idx", "end_idx", "info"]);
-        tags = cat(1, tags, tmp);
-    end
+    xy_deg      (2,:) double
+    fs          (1,1) double    {mustBePositive}
+    ignore_tf   (1,:) logical = false(1,size(xy_deg, 2))
+    % Speed low-pass filter
+    options.lpf_fc              (1,1) double {mustBePositive} = 30    % Cutoff frequency (Hz) for speed smoothing
+    % Blink detection
+    options.blink_threshold     (1,1) double {mustBePositive} = 25    % Threshold for blink detection
+    % Saccade peak detection
+    options.saccade_min_prominence (1,1) double {mustBePositive} = 10 % Minimum peak prominence (deg/s) to count as a saccade
+    options.saccade_max_width   (1,1) double {mustBePositive} = 50    % Maximum peak width (samples) for saccade detection
+    % Savitzky-Golay filter settings
+    options.sg_pos_order        (1,1) double {mustBePositive} = 3     % Polynomial order for position SG filter
+    options.sg_pos_window       (1,1) double {mustBePositive} = 11    % Window length for position SG filter (samples, must be odd)
+    options.sg_vel_order        (1,1) double {mustBePositive} = 2     % Polynomial order for velocity SG filter
+    options.sg_vel_window       (1,1) double {mustBePositive} = 7     % Window length for velocity SG filter (samples, must be odd)
+    options.sg_acc_order        (1,1) double {mustBePositive} = 3     % Polynomial order for acceleration SG filter
+    options.sg_acc_window       (1,1) double {mustBePositive} = 11    % Window length for acceleration SG filter (samples, must be odd)
+    % Drift curvature
+    options.curvature_rate      (1,1) double {mustBePositive} = 50    % Target sample rate (Hz) for curvature computation
 end
 
+% Interpolate missing
+pos = fillmissing(xy_deg, "linear", 2);
 
-function [start_idcs, end_idcs] = logical2bounds(v)
-% LOGICAL2BOUNDS Convert logical vector to start/end index pairs
-%
-% Finds contiguous regions of true values in a logical vector and returns
-% their start and end indices.
-%
-% Inputs:
-%   v - [1 x N] or [N x 1] logical vector
-%
-% Outputs:
-%   start_idcs - Indices where true regions begin
-%   end_idcs   - Indices where true regions end (inclusive)
-
-arguments
-    v logical {mustBeVector}
+% Detect blinks
+blinks = detect_blinks(pos, fs, options.blink_threshold);
+is_blink = false(1, size(pos, 2));
+% Replace + interpolate blinks
+if ~isempty(blinks)
+    for i = 1:height(blinks)
+        ignore_tf(blinks.start_idx(i):blinks.end_idx(i)) = true;
+        is_blink(blinks.start_idx(i):blinks.end_idx(i)) = true;
+        pos(:, blinks.start_idx(i):blinks.end_idx(i)) = nan;
+    end
+    pos = fillmissing(pos, "linear", 2);
 end
 
-    % Find rising and falling edges
-    edges = diff([false v]);
-    start_idcs = find(edges == 1);
-    end_idcs = find(edges == -1) - 1;  % Subtract 1 to get last true index
-    
-    % Handle case where vector ends with true (no falling edge)
-    if length(start_idcs) > length(end_idcs)
-        end_idcs(end+1) = length(v);
+% Position filtered
+xy = sgfilter(pos, fs, options.sg_pos_order, options.sg_pos_window, 0);
+
+% Speed calculation
+v = sgfilter(pos, fs, options.sg_vel_order, options.sg_vel_window, 1);
+s = vecnorm(v, 2, 1);
+[b, a] = butter(2, options.lpf_fc/(fs/2), "low");
+s_filt = filtfilt(b, a, s);
+
+% Find peaks
+[~, locs] = findpeaks(s_filt, ...
+    'MinPeakProminence', options.saccade_min_prominence, ...
+    'MaxPeakWidth', options.saccade_max_width);
+
+% Find endpoints based on acceleration
+acc = sgfilter(s_filt, fs, options.sg_acc_order, options.sg_acc_window, 1);
+saccades = [];
+is_saccade = false(1, size(pos, 2));
+for si = 1:length(locs)
+    saccade = struct();
+    saccade.event = "saccade";
+    peak_idx = locs(si);
+    valid = true;
+
+    ii = 1;
+    while true
+        if (peak_idx - ii) <= 1; break; end
+        if ignore_tf(peak_idx - ii)
+            valid = false;
+            break;
+        end
+        if acc(peak_idx - ii) <= 0
+            break;
+        end
+        ii = ii + 1;
     end
+    if ~valid
+        continue;
+    end
+    saccade.start_idx = peak_idx - ii + 1;
+
+    ii = 1;
+    while true
+        if (peak_idx + ii) >= length(s_filt); break; end
+        if ignore_tf(peak_idx + ii)
+            valid = false;
+            break;
+        end
+        if acc(peak_idx + ii) >= 0
+            break;
+        end
+        ii = ii + 1;
+    end
+    if ~valid
+        continue;
+    end
+    saccade.end_idx = peak_idx + ii - 1;
+
+    % Calculate saccade related stats
+    info = struct();
+    vec = diff(xy(:,[saccade.start_idx, saccade.end_idx]), [], 2);
+    info.amplitude = vecnorm(vec);
+    info.angle = atan2(vec(2), vec(1));
+    info.peak_speed = s(peak_idx);
+
+    saccade.info = {info};
+    saccades = [saccades saccade];
+
+    is_saccade(saccade.start_idx:saccade.end_idx) = true;
+end
+if isempty(saccades)
+    saccades = table('Size', [0 4], ...
+        'VariableTypes', {'double', 'double', 'string', 'cell'}, ...
+        'VariableNames', {'start_idx', 'end_idx', 'event', 'info'});
+else
+    saccades = struct2table(saccades);
+end
+
+% Drift
+is_drift = ~is_blink & ~is_saccade & ~ignore_tf;
+drift_start = find(diff([false, is_drift]) == 1);
+drift_end = find(diff([false, is_drift]) == -1)-1;
+if length(drift_start) > length(drift_end)
+    drift_end(end+1) = size(pos, 2);
+end
+
+drift_info = [];
+for i = 1:length(drift_start)
+    info = struct();
+    info.duration = (drift_end(i) - drift_start(i) + 1) ./ fs;
+    % add other info
+    xy_seg = xy(:, drift_start(i):drift_end(i));
+    info.span = max(pdist(xy_seg')); % max distance between pairs
+
+    if isempty(info.span)
+        info.span = nan;
+    end
+
+    N = size(xy_seg, 2);
+    % Use every nth sample to compute curvature at a meaningful spatial scale
+    stride = max(1, round(fs / options.curvature_rate)); % downsample to ~curvature_rate Hz for curvature
+
+    idx = 1:stride:N;
+    xy_ds = xy_seg(:, idx);
+    N_ds  = size(xy_ds, 2);
+    curv  = nan(N_ds, 1);
+
+    for k = 2:N_ds-1
+        x1 = xy_ds(1,k-1); y1 = xy_ds(2,k-1);
+        x2 = xy_ds(1,k);   y2 = xy_ds(2,k);
+        x3 = xy_ds(1,k+1); y3 = xy_ds(2,k+1);
+
+        a = hypot(x2-x1, y2-y1);
+        b = hypot(x3-x2, y3-y2);
+        c = hypot(x3-x1, y3-y1);
+
+        s_tri   = (a + b + c) / 2;
+        area_sq = s_tri*(s_tri-a)*(s_tri-b)*(s_tri-c);
+
+        if area_sq > 0 && a*b*c > 0
+            curv(k) = 4 * sqrt(area_sq) / (a * b * c);
+        end
+    end
+
+    info.curvature = mean(curv, 'omitnan');
+
+    % Remove extreme outliers if desired (similar to your 300 threshold)
+    curv = abs(curv);
+    info.curvature = mean(curv, 'omitnan');
+    %------
+    drift_info = [drift_info; {info}];
+end
+
+drifts = table( ...
+    drift_start', ...
+    drift_end', ...
+    repelem("drift", length(drift_start), 1), ...
+    drift_info, ...
+    'VariableNames', ["start_idx", "end_idx", "event", "info"]);
+
+
+em = [blinks; saccades; drifts];
 end

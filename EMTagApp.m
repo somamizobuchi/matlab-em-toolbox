@@ -7,13 +7,12 @@ classdef EMTagApp < matlab.apps.AppBase
         UIAxes2                 matlab.ui.control.UIAxes
         GridMain                matlab.ui.container.GridLayout
         TypeListBox             matlab.ui.control.ListBox
-        LoadFileButton          matlab.ui.control.Button
-        NextButton              matlab.ui.control.Button
-        PrevButton              matlab.ui.control.Button
+        ModeLabel               matlab.ui.control.Label
         CrosshairLine           matlab.graphics.chart.decoration.ConstantLine
         MicrometerLine          matlab.graphics.chart.decoration.ConstantLine
         Menu                    matlab.ui.container.Menu
         Slider                  matlab.ui.control.Slider
+        ShortcutsLabel          matlab.ui.control.Label
     end
 
     % Plot Handles
@@ -26,10 +25,9 @@ classdef EMTagApp < matlab.apps.AppBase
 
     % Data Properties
     properties (Access = private)
-        xDataTraces             cell
-        yDataTraces             cell
-        regionTags              (1,:) cell = {}
-        currentTraceIndex       (1,1) double = 1
+        xData                   (1,:) double
+        yData                   (1,:) double
+        regionTags              table
     end
 
     % Region Selection and Configuration
@@ -37,6 +35,7 @@ classdef EMTagApp < matlab.apps.AppBase
         hasFirstPointSelected   logical = false
         temporarySelection      (1,:) struct = struct("start", nan, "end", nan, "type", "")
         currentSelectedRegion   matlab.graphics.chart.decoration.ConstantRegion
+        selectedRegions         matlab.graphics.chart.decoration.ConstantRegion
         validSelectionBounds    (1,2) double {mustBeInteger, mustBePositive} = [1 1]
         isTagged                (1,:) logical = false(1,1);
         eyeMovementTypes        string = ["saccade", "drift", "blink"]
@@ -51,6 +50,8 @@ classdef EMTagApp < matlab.apps.AppBase
         panEnabled              logical = false
         isShiftDown             logical = false
         editEnabled             logical = false
+        suppressTypeApply       logical = false
+        cutEnabled              logical = false
     end
 
     methods (Access = private)
@@ -59,8 +60,12 @@ classdef EMTagApp < matlab.apps.AppBase
 
         function handleMousePress(app, src, event)
             mouseX = event.IntersectionPoint(1);
-            xData = app.xPlotHandle.XData;
-            [~, clickedIndex] = min(abs(xData - mouseX));
+            [~, clickedIndex] = min(abs(app.xPlotHandle.XData - mouseX));
+
+            if app.cutEnabled
+                app.performCut(clickedIndex);
+                return;
+            end
 
             if app.editEnabled
                 return;
@@ -87,8 +92,24 @@ classdef EMTagApp < matlab.apps.AppBase
                     return;
                 end
 
+                % Clamp the endpoint to the free gap around the anchor, then
+                % reject if the resulting span still touches any existing tag.
+                % Guards against a stale endpoint from a missed motion event.
+                endpoint = clip(app.currentSelectedRegion.Value(2), ...
+                    app.validSelectionBounds(1), app.validSelectionBounds(2));
+                app.currentSelectedRegion.Value(2) = endpoint;
                 app.currentSelectedRegion.Value = sort(app.currentSelectedRegion.Value, "ascend");
-                app.isTagged(app.currentSelectedRegion.Value(1):app.currentSelectedRegion.Value(2)) = true;
+                span = app.currentSelectedRegion.Value(1):app.currentSelectedRegion.Value(2);
+                if any(app.isTagged(span))
+                    warning("Selection overlaps an existing tag");
+                    beep;
+                    delete(app.currentSelectedRegion);
+                    app.currentSelectedRegion = matlab.graphics.chart.decoration.ConstantRegion.empty;
+                    app.resetSelectionState();
+                    return;
+                end
+
+                app.isTagged(span) = true;
                 app.updateRegionSelection(false);
                 app.resetSelectionState();
             end
@@ -103,6 +124,16 @@ classdef EMTagApp < matlab.apps.AppBase
                 case 'b'
                     app.selectEyeMovementType('blink');
                 case 'escape'
+                    if app.cutEnabled
+                        app.setMode('edit');
+                        return;
+                    end
+                    if app.editEnabled
+                        app.clearSelectedRegions();
+                        app.currentSelectedRegion = matlab.graphics.chart.decoration.ConstantRegion.empty;
+                        app.resetSelectionState();
+                        return;
+                    end
                     if app.hasFirstPointSelected
                         delete(app.currentSelectedRegion);
                         app.currentSelectedRegion = matlab.graphics.chart.decoration.ConstantRegion.empty;
@@ -113,15 +144,42 @@ classdef EMTagApp < matlab.apps.AppBase
                     end
                     app.updateRegionSelection(false);
                 case 'backspace'
+                    if app.editEnabled
+                        if isempty(app.selectedRegions)
+                            return;
+                        end
+                        for i = 1:numel(app.selectedRegions)
+                            r = app.selectedRegions(i);
+                            if ~isvalid(r)
+                                continue;
+                            end
+                            bounds = sort(r.Value);
+                            app.isTagged(bounds(1):bounds(2)) = false;
+                            delete(r);
+                        end
+                        app.selectedRegions = matlab.graphics.chart.decoration.ConstantRegion.empty;
+                        app.currentSelectedRegion = matlab.graphics.chart.decoration.ConstantRegion.empty;
+                        return;
+                    end
                     if isempty(app.currentSelectedRegion)
                         return;
                     end
+                    bounds = sort(app.currentSelectedRegion.Value);
+                    app.isTagged(bounds(1):bounds(2)) = false;
                     delete(app.currentSelectedRegion);
                     app.currentSelectedRegion = matlab.graphics.chart.decoration.ConstantRegion.empty;
+                case 'm'
+                    if app.editEnabled
+                        app.mergeAdjacentRegions();
+                    end
                 case 'shift'
                     app.isShiftDown = true;
+                case 'c'
+                    app.setMode('cut');
                 case 'e'
-                    app.toggleEditMode();
+                    app.setMode('edit');
+                case 't'
+                    app.setMode('tag');
             end
         end
 
@@ -132,22 +190,40 @@ classdef EMTagApp < matlab.apps.AppBase
         end
 
         function handleMouseMove(app, src, event)
+            if app.cutEnabled
+                x = clip(round(app.UIAxes.CurrentPoint(1)), 1, length(app.xData));
+                app.CrosshairLine.Value = x;
+                app.CrosshairLine.Visible = "on";
+                % Mirror the cursor location in the micrometer view.
+                plt_rng = -100:100;
+                plt_idx = unique(clip(x + plt_rng, 1, length(app.xPlotHandle.XData)));
+                app.xPlotHandle2.XData = plt_idx;
+                app.xPlotHandle2.YData = app.xData(plt_idx);
+                app.yPlotHandle2.XData = plt_idx;
+                app.yPlotHandle2.YData = app.yData(plt_idx);
+                app.MicrometerLine.Value = x;
+                app.MicrometerLine.Visible = "on";
+                return;
+            end
             if app.editEnabled
-                x = clip(round(app.UIAxes.CurrentPoint(1)), 1, length(app.xDataTraces{app.currentTraceIndex}));
+                if ~isempty(app.currentSelectedRegion)
+                    return;
+                end
+                x = clip(round(app.UIAxes.CurrentPoint(1)), 1, length(app.xData));
                 % % Update micrometer view
                 app.CrosshairLine.Value = x;
                 plt_rng = -100:100;
                 plt_idx = unique(clip(x + plt_rng, 1, length(app.xPlotHandle.XData)));
                 app.xPlotHandle2.XData = plt_idx;
-                app.xPlotHandle2.YData = app.xDataTraces{app.currentTraceIndex}(plt_idx);
+                app.xPlotHandle2.YData = app.xData(plt_idx);
                 app.yPlotHandle2.XData = plt_idx;
-                app.yPlotHandle2.YData = app.yDataTraces{app.currentTraceIndex}(plt_idx);
+                app.yPlotHandle2.YData = app.yData(plt_idx);
                 app.MicrometerLine.Value = x;
                 app.MicrometerLine.Visible = "on";
                 return;
             end
             if ~app.hasFirstPointSelected
-                x = clip(round(app.UIAxes.CurrentPoint(1)), 1, length(app.xDataTraces{app.currentTraceIndex}));
+                x = clip(round(app.UIAxes.CurrentPoint(1)), 1, length(app.xData));
                 if app.isTagged(x)
                     available = find(~app.isTagged);
                     if ~any(available)
@@ -159,13 +235,13 @@ classdef EMTagApp < matlab.apps.AppBase
 
                 % Update micrometer view
                 app.CrosshairLine.Value = x;
-                app.CrosshairLine.Visible = "on";
+                app.CrosshairLine.Visible = ~app.editEnabled;
                 plt_rng = -100:100;
                 plt_idx = unique(clip(x + plt_rng, 1, length(app.xPlotHandle.XData)));
                 app.xPlotHandle2.XData = plt_idx;
-                app.xPlotHandle2.YData = app.xDataTraces{app.currentTraceIndex}(plt_idx);
+                app.xPlotHandle2.YData = app.xData(plt_idx);
                 app.yPlotHandle2.XData = plt_idx;
-                app.yPlotHandle2.YData = app.yDataTraces{app.currentTraceIndex}(plt_idx);
+                app.yPlotHandle2.YData = app.yData(plt_idx);
                 app.MicrometerLine.Value = x;
                 app.MicrometerLine.Visible = "on";
             end
@@ -173,18 +249,57 @@ classdef EMTagApp < matlab.apps.AppBase
                 x = round(app.UIAxes.CurrentPoint(1));
                 x = clip(x, app.validSelectionBounds(1), app.validSelectionBounds(2));
                 app.currentSelectedRegion.Value(2) = x;
-                
+
                 idx_sort = sort(app.currentSelectedRegion.Value);
                 plt_idx = idx_sort(1):idx_sort(2);
                 app.xPlotHandle2.XData = plt_idx;
-                app.xPlotHandle2.YData = app.xDataTraces{app.currentTraceIndex}(plt_idx);
+                app.xPlotHandle2.YData = app.xData(plt_idx);
                 app.yPlotHandle2.XData = plt_idx;
-                app.yPlotHandle2.YData = app.yDataTraces{app.currentTraceIndex}(plt_idx);
+                app.yPlotHandle2.YData = app.yData(plt_idx);
                 app.MicrometerLine.Visible = "off";
             end
         end
 
         function handleRegionClicked(app, src, event)
+            if app.cutEnabled
+                x = clip(round(app.UIAxes.CurrentPoint(1)), 1, length(app.xData));
+                app.performCut(x);
+                return;
+            end
+            if app.editEnabled
+                % Multiselect: toggle the clicked region in/out of the
+                % selection list. The most-recently clicked region becomes
+                % the "current" one (drives type list + micrometer view).
+                if app.isRegionSelected(src)
+                    app.deselectRegion(src);
+                    if isempty(app.selectedRegions)
+                        app.currentSelectedRegion = matlab.graphics.chart.decoration.ConstantRegion.empty;
+                    else
+                        app.currentSelectedRegion = app.selectedRegions(end);
+                    end
+                else
+                    app.selectRegion(src);
+                    app.currentSelectedRegion = src;
+                end
+                app.resetSelectionState();
+                if ~isempty(app.currentSelectedRegion)
+                    cur = app.currentSelectedRegion;
+                    % Sync the listbox to the clicked region without
+                    % re-applying the type back onto the selection.
+                    app.suppressTypeApply = true;
+                    app.selectEyeMovementType(app.TypeListBox.Items{cur.UserData.typeIndex});
+                    app.suppressTypeApply = false;
+                    plt_idx = sort(cur.Value);
+                    plt_idx = plt_idx(1):plt_idx(2);
+                    app.xPlotHandle2.XData = plt_idx;
+                    app.xPlotHandle2.YData = app.xData(plt_idx);
+                    app.yPlotHandle2.XData = plt_idx;
+                    app.yPlotHandle2.YData = app.yData(plt_idx);
+                    app.MicrometerLine.Visible = "off";
+                end
+                return;
+            end
+
             if ~isempty(app.currentSelectedRegion)
                 app.updateRegionSelection(false)
             end
@@ -195,6 +310,17 @@ classdef EMTagApp < matlab.apps.AppBase
         end
 
         function handleTypeChanged(app, ~, evt)
+            if app.editEnabled && ~isempty(app.selectedRegions) && ~app.suppressTypeApply
+                for i = 1:numel(app.selectedRegions)
+                    r = app.selectedRegions(i);
+                    if ~isvalid(r)
+                        continue;
+                    end
+                    r.FaceColor = app.regionColors(evt.ValueIndex,:);
+                    r.UserData.typeIndex = evt.ValueIndex;
+                end
+                return;
+            end
             if isempty(app.currentSelectedRegion)
                 return;
             end
@@ -202,29 +328,8 @@ classdef EMTagApp < matlab.apps.AppBase
             app.currentSelectedRegion.UserData.typeIndex = evt.ValueIndex;
         end
 
-        function handleNavigationButtonPush(app, src, ~)
-            app.regionTags{app.currentTraceIndex} = app.getCurrentTags();
-            app.updateRegionSelection(false);
-            newIndex = app.currentTraceIndex;
-            if src == app.NextButton
-                newIndex = newIndex + 1;
-            else
-                newIndex = newIndex - 1;
-            end
-            newIndex = clip(newIndex, 1, length(app.xDataTraces));
-            if (newIndex == app.currentTraceIndex)
-                return;
-            end
-
-            app.updateNavigationButtonStates(newIndex);
-            app.currentTraceIndex = newIndex;
-            app.resetSelectionState();
-            app.clearRegions();
-            app.plotCurrentTrace();
-        end
-
         function handleClose(app, ~, ~)
-            app.regionTags{app.currentTraceIndex} = app.getCurrentTags();
+            app.regionTags = app.getCurrentTags();
             uiresume(app.UIFigure);
             delete(app.UIFigure);
         end
@@ -239,7 +344,7 @@ classdef EMTagApp < matlab.apps.AppBase
         end
 
         function handleScroll(app, src, evt)
-            slideAmout = app.Slider.Value + evt.VerticalScrollCount * evt.VerticalScrollAmount / 100;
+            slideAmout = app.Slider.Value + evt.VerticalScrollCount * evt.VerticalScrollAmount / 400;
             app.Slider.Value = clip(slideAmout, app.Slider.Limits(1), app.Slider.Limits(2));
             samples = 1000;
             range = [-samples / 2, samples/2];
@@ -263,38 +368,63 @@ classdef EMTagApp < matlab.apps.AppBase
                 app.currentSelectedRegion.FaceAlpha = app.alphaSelected;
             else
                 app.currentSelectedRegion.LineStyle = 'none';
+                app.currentSelectedRegion.EdgeColor = 'none';
                 app.currentSelectedRegion.FaceAlpha = app.alphaUnselected;
                 app.currentSelectedRegion = matlab.graphics.chart.decoration.ConstantRegion.empty;
             end
         end
 
-        function valid = isValidIndex(app, index)
-            regions = findobj(app.UIAxes.Children, 'type', 'constantregion');
-            if isempty(regions)
-                valid = true;
-                return;
-            end
-            bds = cat(1, regions.Value);
-            valid = ~any(isbetween(index, bds(:,1), bds(:,2), "closed"));
-        end
-
-        function valid = isValidRegion(app, regionIndices)
-            regions = findobj(app.UIAxes.Children, 'type', 'constantregion');
-            regions = regions(regions ~= app.currentSelectedRegion);
-            if isempty(regions)
-                valid = true;
-                return;
-            end
-            regionData = cat(1, regions.UserData);
-            existingRegions = cat(1, regionData.region);
-            for i = 1:height(existingRegions)
-                isSeparated = (regionIndices(2) < existingRegions(i,1)) || (existingRegions(i,2) < regionIndices(1));
-                if ~isSeparated
-                    valid = false;
+        function tf = isRegionSelected(app, region)
+            tf = false;
+            for i = 1:numel(app.selectedRegions)
+                if app.selectedRegions(i) == region
+                    tf = true;
                     return;
                 end
             end
-            valid = true;
+        end
+
+        function selectRegion(app, region)
+            if app.isRegionSelected(region)
+                return;
+            end
+            region.LineStyle = '-';
+            region.LineWidth = 1;
+            region.EdgeColor = 'k';
+            region.FaceAlpha = app.alphaSelected;
+            app.selectedRegions(end+1) = region;
+        end
+
+        function deselectRegion(app, region)
+            % Remove from the selection list (logical) and reset styling
+            % (visual). Tolerates an already-deleted handle.
+            keep = true(1, numel(app.selectedRegions));
+            for i = 1:numel(app.selectedRegions)
+                if app.selectedRegions(i) == region
+                    keep(i) = false;
+                end
+            end
+            app.selectedRegions = app.selectedRegions(keep);
+            if ~isvalid(region)
+                return;
+            end
+            region.LineStyle = 'none';
+            region.EdgeColor = 'none';
+            region.FaceAlpha = app.alphaUnselected;
+        end
+
+        function clearSelectedRegions(app)
+            regions = app.selectedRegions;
+            app.selectedRegions = matlab.graphics.chart.decoration.ConstantRegion.empty;
+            for i = 1:numel(regions)
+                r = regions(i);
+                if ~isvalid(r)
+                    continue;
+                end
+                r.LineStyle = 'none';
+                r.EdgeColor = 'none';
+                r.FaceAlpha = app.alphaUnselected;
+            end
         end
 
         function hregion = plotRegion(app, regionIndices, typeIndex)
@@ -314,7 +444,7 @@ classdef EMTagApp < matlab.apps.AppBase
         end
 
         function updateIsTagged(app)
-            app.isTagged = false(1, length(app.xDataTraces{app.currentTraceIndex}));
+            app.isTagged = false(1, length(app.xData));
             regions = app.getRegions();
             for i = 1:length(regions)
                 bounds = regions(i).Value;
@@ -323,19 +453,34 @@ classdef EMTagApp < matlab.apps.AppBase
         end
 
         function tags = getCurrentTags(app)
+            % Returns an event table matching detect_ems' output schema:
+            %   start_idx | end_idx | event (string) | info (cell)
             regions = findobj(app.UIAxes.Children, 'type', 'constantregion');
             if isempty(regions)
-                tags = [];
+                tags = app.emptyEventTable();
                 return;
             end
-            regionData = [regions.UserData];
-            tags = [];
-            for i = 1:length(regionData)
-                tag = struct("type", app.eyeMovementTypes(regionData(i).typeIndex), ...
-                    "start_idx", regionData(i).region(1), ...
-                    "end_idx", regionData(i).region(2));
-                tags = cat(2, tags, tag);
+            n = length(regions);
+            start_idx = zeros(n, 1);
+            end_idx = zeros(n, 1);
+            event = strings(n, 1);
+            info = cell(n, 1);
+            for i = 1:n
+                bounds = sort(regions(i).Value);
+                start_idx(i) = bounds(1);
+                end_idx(i) = bounds(2);
+                event(i) = app.eyeMovementTypes(regions(i).UserData.typeIndex);
+                info{i} = struct();
             end
+            tags = table(start_idx, end_idx, event, info, ...
+                'VariableNames', ["start_idx", "end_idx", "event", "info"]);
+            tags = sortrows(tags, "start_idx");
+        end
+
+        function T = emptyEventTable(~)
+            T = table('Size', [0 4], ...
+                'VariableTypes', {'double', 'double', 'string', 'cell'}, ...
+                'VariableNames', {'start_idx', 'end_idx', 'event', 'info'});
         end
 
         function clearRegions(app)
@@ -350,51 +495,137 @@ classdef EMTagApp < matlab.apps.AppBase
             regions = findobj(app.UIAxes.Children, 'type', 'constantregion');
         end
 
+        function mergeAdjacentRegions(app)
+            % Merge consecutive regions that share the same type into a
+            % single region. "Consecutive" means the gap between one
+            % region's end and the next region's start is empty (i.e. they
+            % touch or are immediately adjacent samples). Rebuilds the
+            % merged regions from the current tags, then refreshes isTagged.
+            regions = app.getRegions();
+            if numel(regions) < 2
+                return;
+            end
+
+            n = numel(regions);
+            starts = zeros(n, 1);
+            ends = zeros(n, 1);
+            types = zeros(n, 1);
+            for i = 1:n
+                b = sort(regions(i).Value);
+                starts(i) = b(1);
+                ends(i) = b(2);
+                types(i) = regions(i).UserData.typeIndex;
+            end
+
+            [starts, order] = sort(starts);
+            ends = ends(order);
+            types = types(order);
+
+            % Greedily merge runs of same-type regions whose samples are
+            % contiguous (next start <= current end + 1).
+            mStart = starts(1);
+            mEnd = ends(1);
+            mType = types(1);
+            merged = struct("start", {}, "end", {}, "type", {});
+            for i = 2:n
+                if types(i) == mType && starts(i) <= mEnd + 1
+                    mEnd = max(mEnd, ends(i));
+                else
+                    merged(end+1) = struct("start", mStart, "end", mEnd, "type", mType); %#ok<AGROW>
+                    mStart = starts(i);
+                    mEnd = ends(i);
+                    mType = types(i);
+                end
+            end
+            merged(end+1) = struct("start", mStart, "end", mEnd, "type", mType);
+
+            if numel(merged) == n
+                return; % nothing merged
+            end
+
+            % Capture the sample ranges of the currently-selected regions so
+            % the selection can be restored onto the rebuilt regions. Only
+            % regions overlapping these ranges are re-selected (re-selecting
+            % every rebuilt region was the cause of "all regions select").
+            selRanges = zeros(numel(app.selectedRegions), 2);
+            keep = 1;
+            for i = 1:numel(app.selectedRegions)
+                if ~isvalid(app.selectedRegions(i))
+                    continue;
+                end
+                b = sort(app.selectedRegions(i).Value);
+                selRanges(keep,:) = [b(1), b(2)];
+                keep = keep + 1;
+            end
+            selRanges = selRanges(1:keep-1, :);
+
+            delete(regions);
+            app.selectedRegions = matlab.graphics.chart.decoration.ConstantRegion.empty;
+            app.currentSelectedRegion = matlab.graphics.chart.decoration.ConstantRegion.empty;
+            for i = 1:numel(merged)
+                h = app.plotRegion([merged(i).start, merged(i).end], merged(i).type);
+                if app.editEnabled
+                    h.HitTest = "on";
+                else
+                    h.HitTest = "off";
+                end
+                overlapsSelection = any( ...
+                    merged(i).start <= selRanges(:,2) & ...
+                    merged(i).end   >= selRanges(:,1));
+                if overlapsSelection
+                    app.selectRegion(h);
+                    app.currentSelectedRegion = h;
+                end
+            end
+            app.updateIsTagged();
+        end
+
         function resetSelectionState(app)
-            app.CrosshairLine.Visible = true;
+            app.CrosshairLine.Visible = ~app.editEnabled;
             app.hasFirstPointSelected = false;
         end
 
         function out = findValidBounds(app)
-            out = [1, length(app.xDataTraces{app.currentTraceIndex})];
-            regions = app.getRegions();
-            regions = regions(regions ~= app.currentSelectedRegion);
-            if isempty(regions)
-                return;
-            end
-            bds = cat(1, regions.Value);
+            % Bound the contiguous untagged gap containing the selection
+            % anchor, so a drag in either direction cannot cross into an
+            % existing tag. Derived directly from app.isTagged (the single
+            % source of truth for occupied samples).
+            anchor = app.currentSelectedRegion.Value(1);
+            out = [1, length(app.xData)];
 
-            % Find the maximum end value of regions that end before or at current start
-            regions_before = bds(:,2) <= app.currentSelectedRegion.Value(1);
-            if any(regions_before)
-                out(1) = max(bds(regions_before, 2)) + 1;
+            % Nearest tagged sample to the left of the anchor.
+            before = find(app.isTagged(1:anchor), 1, 'last');
+            if ~isempty(before)
+                out(1) = before + 1;
             end
 
-            % Find the minimum start value of regions that start at or after current end
-            regions_after = bds(:,1) >= app.currentSelectedRegion.Value(2);
-            if any(regions_after)
-                out(2) = min(bds(regions_after, 1)) - 1;
+            % Nearest tagged sample to the right of the anchor.
+            after = anchor + find(app.isTagged(anchor+1:end), 1, 'first');
+            if ~isempty(after)
+                out(2) = after - 1;
             end
         end
 
         % ========== Data Visualization ==========
 
         function plotCurrentTrace(app)
-            traceIndex = app.currentTraceIndex;
-            app.xPlotHandle.XData = 1:length(app.xDataTraces{traceIndex});
-            app.xPlotHandle.YData = app.xDataTraces{traceIndex};
-            app.yPlotHandle.XData = 1:length(app.yDataTraces{traceIndex});
-            app.yPlotHandle.YData = app.yDataTraces{traceIndex};
-            
-            app.validSelectionBounds = [1, length(app.xDataTraces{traceIndex})];
-            app.isTagged = false(1, length(app.xDataTraces{traceIndex}));
+            app.xPlotHandle.XData = 1:length(app.xData);
+            app.xPlotHandle.YData = app.xData;
+            app.yPlotHandle.XData = 1:length(app.yData);
+            app.yPlotHandle.YData = app.yData;
 
-            for i = 1:length(app.regionTags{traceIndex})
-                tag = app.regionTags{traceIndex}(i);
-                typeIndex = find(matches(app.TypeListBox.Items, tag.type));
-                h = app.plotRegion([tag.start_idx, tag.end_idx], typeIndex);
+            app.validSelectionBounds = [1, length(app.xData)];
+            app.isTagged = false(1, length(app.xData));
+
+            T = app.regionTags;
+            for i = 1:height(T)
+                typeIndex = find(matches(app.TypeListBox.Items, T.event(i)));
+                if isempty(typeIndex)
+                    continue;
+                end
+                h = app.plotRegion([T.start_idx(i), T.end_idx(i)], typeIndex);
                 h.HitTest = "off";
-                app.isTagged(tag.start_idx:tag.end_idx) = true;
+                app.isTagged(T.start_idx(i):T.end_idx(i)) = true;
             end
         end
 
@@ -413,20 +644,6 @@ classdef EMTagApp < matlab.apps.AppBase
                 'ValueIndex', app.TypeListBox.ValueIndex, ...
                 'PreviousValueIndex', previousIndex);
             app.handleTypeChanged(app.TypeListBox, evt);
-        end
-
-        function updateNavigationButtonStates(app, traceIndex)
-            if traceIndex == length(app.xDataTraces)
-                app.NextButton.Enable = false;
-            else
-                app.NextButton.Enable = true;
-            end
-
-            if traceIndex == 1
-                app.PrevButton.Enable = false;
-            else
-                app.PrevButton.Enable = true;
-            end
         end
 
         % ========== Interaction Modes ==========
@@ -451,75 +668,153 @@ classdef EMTagApp < matlab.apps.AppBase
             app.zoomEnabled = false;
         end
 
-        function toggleTagging(app)
-            pan(app.UIAxes, 'off');
-            zoom(app.UIAxes, 'off');
-            app.zoomEnabled = false;
-            app.panEnabled = false;
-            disableDefaultInteractivity(app.UIAxes);
+        function setMode(app, mode)
+            % Switch to one of the three top-level modes: 'tag', 'edit', or
+            % 'cut'. Each mode is mutually exclusive. Any in-progress
+            % selection or multi-selection is cleared on every transition so
+            % a stray drag/click left over from the previous mode can't act.
+            mode = lower(mode);
+
+            % Tear down whatever the previous mode left behind.
+            if app.hasFirstPointSelected && ~isempty(app.currentSelectedRegion)
+                delete(app.currentSelectedRegion);
+            end
+            app.currentSelectedRegion = matlab.graphics.chart.decoration.ConstantRegion.empty;
+            app.clearSelectedRegions();
+            app.hasFirstPointSelected = false;
+            app.MicrometerLine.Visible = "off";
+
+            app.editEnabled = strcmp(mode, 'edit');
+            app.cutEnabled  = strcmp(mode, 'cut');
+
+            regions = findobj(app.UIAxes.Children, 'type', 'constantregion');
+
+            switch mode
+                case 'tag'
+                    % Tag mode: regions are not clickable, crosshair follows
+                    % the cursor as a solid line for placing new tags. Turn
+                    % off zoom/pan so clicks place tags.
+                    pan(app.UIAxes, 'off');
+                    zoom(app.UIAxes, 'off');
+                    app.zoomEnabled = false;
+                    app.panEnabled = false;
+                    disableDefaultInteractivity(app.UIAxes);
+                    set(regions, "HitTest", "off");
+                    app.CrosshairLine.LineStyle = "-";
+                    app.CrosshairLine.Visible = "on";
+                    app.CrosshairLine.HitTest = "off";
+                    app.CrosshairLine.Layer = "bottom";
+                case 'edit'
+                    % Edit mode: regions clickable for (multi)select; no
+                    % crosshair.
+                    set(regions, "HitTest", "on");
+                    app.CrosshairLine.LineStyle = "-";
+                    app.CrosshairLine.Visible = "off";
+                    app.CrosshairLine.HitTest = "off";
+                    app.CrosshairLine.Layer = "bottom";
+                case 'cut'
+                    % Cut mode: regions clickable (so they can be split) and a
+                    % dotted crosshair follows the cursor to mark the cut.
+                    set(regions, "HitTest", "on");
+                    app.CrosshairLine.LineStyle = ":";
+                    app.CrosshairLine.Visible = "on";
+                    app.CrosshairLine.HitTest = "off";
+                    app.CrosshairLine.Layer = "top";
+            end
+
+            app.resetSelectionState();
+            app.updateModeLabel();
         end
 
-        function toggleEditMode(app)
-            app.editEnabled = ~app.editEnabled;
-            if app.editEnabled
-                app.resetSelectionState();
-                regions = findobj(app.UIAxes.Children, 'type', 'constantregion');
-                set(regions, "HitTest", "on");
-                app.CrosshairLine.Visible = "on";
-                app.CrosshairLine.HitTest = "off";
-                app.CrosshairLine.Layer = "bottom";
+        function updateModeLabel(app)
+            if app.cutEnabled
+                name = "Cut";
+            elseif app.editEnabled
+                name = "Edit";
             else
-                regions = findobj(app.UIAxes.Children, 'type', 'constantregion');
-                set(regions, "HitTest", "off");
-                app.resetSelectionState();
-                app.updateRegionSelection(false);
+                name = "Tag";
             end
+            app.ModeLabel.Text = "Mode: " + name;
         end
 
-        % ========== Input Validation ==========
+        function performCut(app, cutIndex)
+            % Split the region containing cutIndex into two adjacent regions
+            % of the same type at cutIndex. The left region ends at cutIndex,
+            % the right begins at cutIndex+1. No-op if cutIndex isn't inside a
+            % region or sits at a boundary (nothing to split off).
+            cutIndex = clip(round(cutIndex), 1, length(app.xData));
+            target = matlab.graphics.chart.decoration.ConstantRegion.empty;
+            regions = app.getRegions();
+            for i = 1:numel(regions)
+                b = sort(regions(i).Value);
+                if cutIndex >= b(1) && cutIndex <= b(2)
+                    target = regions(i);
+                    break;
+                end
+            end
+            if isempty(target)
+                beep;
+                return;
+            end
 
-        function checkValidInput(app, xTraces, yTraces)
-            arguments
-                app             EMTagApp
-                xTraces (1,:)   cell
-                yTraces (1,:)   cell
-            end
-            if length(xTraces) ~= length(yTraces)
-                error("Inputs xTraces and yTraces must be the same length");
+            bounds = sort(target.Value);
+            typeIndex = target.UserData.typeIndex;
+            if cutIndex <= bounds(1) || cutIndex >= bounds(2)
+                % Cut at or outside an edge would yield an empty piece.
+                beep;
+                return;
             end
 
-            if ~all(cellfun(@isvector, xTraces) & cellfun(@isvector, yTraces))
-                error("All elements in xTraces and yTraces must be vectors");
-            end
-
-            if ~all(cellfun(@length, xTraces) == cellfun(@length, yTraces))
-                error("Each corresponding elements in xTraces and yTraces must be of the same length");
-            end
+            delete(target);
+            left = app.plotRegion([bounds(1), cutIndex], typeIndex);
+            right = app.plotRegion([cutIndex + 1, bounds(2)], typeIndex);
+            % Keep regions clickable so they can be cut again.
+            set([left, right], "HitTest", "on");
+            app.updateIsTagged();
         end
     end
 
     % App Initialization and Construction
     methods (Access = public)
 
-        function app = EMTagApp(xDataTraces, yDataTraces, regionTags)
+        function app = EMTagApp(xy_deg, events)
+            % EMTagApp  Manual eye-movement tagging app.
+            %
+            %   app = EMTagApp(xy_deg)
+            %   app = EMTagApp(xy_deg, events)
+            %
+            %   xy_deg - (2 x N) gaze position trace. Row 1 = horizontal (x),
+            %            Row 2 = vertical (y). Same layout as DETECT_EMS' input.
+            %   events - Event table in DETECT_EMS' schema (columns start_idx,
+            %            end_idx, event, info) used to pre-populate the app with
+            %            detected events for manual review/correction. Defaults
+            %            to an empty table. GetTags returns the (edited) events
+            %            in this same table format.
             arguments
-                xDataTraces (1,:) cell
-                yDataTraces (1,:) cell
-                regionTags  (1,:) cell = {}
+                xy_deg  (2,:) double
+                events  table = table('Size', [0 4], ...
+                    'VariableTypes', {'double', 'double', 'string', 'cell'}, ...
+                    'VariableNames', {'start_idx', 'end_idx', 'event', 'info'})
             end
-            app.checkValidInput(xDataTraces, yDataTraces);
-            app.xDataTraces = xDataTraces;
-            app.yDataTraces = yDataTraces;
+            app.xData = xy_deg(1,:);
+            app.yData = xy_deg(2,:);
+            app.regionTags = events;
 
             app.UIFigure = uifigure("Name", "EM Tag App", "Position", [0 0 1280 720]);
             gridLayout = uigridlayout(app.UIFigure);
             app.GridMain = gridLayout;
-            gridLayout.RowHeight = {22, '1x', 'fit', '0.6x', 'fit'};
-            gridLayout.ColumnWidth = {150, '1x'};
+            gridLayout.RowHeight = {22, '1x', 'fit', '0.6x'};
+            gridLayout.ColumnWidth = {220, '1x'};
             app.UIFigure.WindowScrollWheelFcn = @(src, evt) app.handleScroll(src, evt);
 
-            app.LoadFileButton = uibutton(gridLayout, ...
-                'Text', 'Load File');
+            app.ModeLabel = uilabel(gridLayout, ...
+                'Text', 'Mode: Tag', ...
+                'FontWeight', 'bold', ...
+                'FontSize', 14, ...
+                'HorizontalAlignment', 'center', ...
+                'VerticalAlignment', 'center');
+            app.ModeLabel.Layout.Row = 1;
+            app.ModeLabel.Layout.Column = 1;
 
             app.TypeListBox = uilistbox(gridLayout, ...
                 "Items", app.eyeMovementTypes, ...
@@ -534,6 +829,33 @@ classdef EMTagApp < matlab.apps.AppBase
                     'BackgroundColor', (1 - app.alphaUnselected) + app.alphaUnselected * app.regionColors(i,:));
                 addStyle(app.TypeListBox, style, 'item', i);
             end
+
+            % Keyboard shortcuts reference (bottom-left)
+            shortcuts = [
+                "Shortcuts"
+                ""
+                "s         Saccade type"
+                "d         Drift type"
+                "b         Blink type"
+                ""
+                "t         Tag mode"
+                "e         Edit mode"
+                "c         Cut mode"
+                ""
+                "m         Merge adjacent (edit)"
+                "Esc       Cancel selection"
+                "Backspace Delete region"
+                ""
+                "Ctrl+Z    Zoom"
+                "Ctrl+G    Pan"
+                ];
+            app.ShortcutsLabel = uilabel(gridLayout, ...
+                "Text", shortcuts, ...
+                "FontName", "monospaced", ...
+                "FontSize", 11, ...
+                "VerticalAlignment", "top");
+            app.ShortcutsLabel.Layout.Row = [3 4];
+            app.ShortcutsLabel.Layout.Column = 1;
 
             % Main axes
             app.UIAxes = uiaxes(gridLayout);
@@ -560,7 +882,7 @@ classdef EMTagApp < matlab.apps.AppBase
             app.Slider = uislider(gridLayout, "MajorTicks", [], "MinorTicks", [], "Limits", [0 1]);
             app.Slider.Layout.Row = 3;
             app.Slider.Layout.Column = 2;
-            app.Slider.ValueChangedFcn = @(src, evt) app.handleSliderChanged(src, evt); 
+            app.Slider.ValueChangedFcn = @(src, evt) app.handleSliderChanged(src, evt);
 
             % Secondary axes
             app.UIAxes2 = uiaxes(gridLayout);
@@ -579,25 +901,8 @@ classdef EMTagApp < matlab.apps.AppBase
 
             app.MicrometerLine = xline(app.UIAxes2,0, 'LineWidth', 2, 'Color', 'k', 'Alpha', 1);
 
-            buttonGridLayout = uigridlayout(gridLayout, [1, 2]);
-            buttonGridLayout.Layout.Row = 5;
-            buttonGridLayout.Layout.Column = 2;
-            app.PrevButton = uibutton(buttonGridLayout, ...
-                'Text', 'Previous', ...
-                'ButtonPushedFcn', @(src, evt) app.handleNavigationButtonPush(src, evt));
-            app.NextButton = uibutton(buttonGridLayout, ...
-                'Text', 'Next', ...
-                'ButtonPushedFcn', @(src, evt) app.handleNavigationButtonPush(src, evt));
-
-            app.updateNavigationButtonStates(app.currentTraceIndex);
-
-            if isempty(regionTags)
-                app.regionTags = cell(1, length(app.xDataTraces));
-            else
-                app.regionTags = regionTags;
-            end
-
             app.plotCurrentTrace();
+            app.mergeAdjacentRegions();
 
             app.CrosshairLine = xline(app.UIAxes, 0, 'LineWidth', 1);
             app.CrosshairLine.Visible = "on";
@@ -607,7 +912,7 @@ classdef EMTagApp < matlab.apps.AppBase
             app.Menu = uimenu('Parent', app.UIFigure, 'Label', 'Hot Keys');
             uimenu('Parent', app.Menu, 'Label', 'Zoom', 'Accelerator', 'z', 'Callback', @(src, evt) app.toggleZoom());
             uimenu('Parent', app.Menu, 'Label', 'Pan', 'Accelerator', 'g', 'Callback', @(src, evt) app.togglePan());
-            uimenu('Parent', app.Menu, 'Label', 'Tag', 'Accelerator', 't', 'Callback', @(src, evt) app.toggleTagging());
+            uimenu('Parent', app.Menu, 'Label', 'Tag', 'Accelerator', 't', 'Callback', @(src, evt) app.setMode('tag'));
 
             % Set callbacks
             app.UIAxes.ButtonDownFcn = @(src, evt) app.handleMousePress(src, evt);
