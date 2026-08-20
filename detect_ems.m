@@ -86,6 +86,9 @@ arguments
 end
 
 % Interpolate missing
+% fillmissing only treats NaN as missing, so Inf/-Inf must be converted
+% to NaN first or they pass through untouched and reach filtfilt later.
+xy_deg(~isfinite(xy_deg)) = nan;
 pos = fillmissing(xy_deg, "linear", 2);
 
 % Detect blinks
@@ -99,6 +102,19 @@ if ~isempty(blinks)
         pos(:, blinks.start_idx(i):blinks.end_idx(i)) = nan;
     end
     pos = fillmissing(pos, "linear", 2);
+end
+
+% If blinks cover the entire trace, there are no finite samples left to
+% interpolate from, and fillmissing leaves pos all-NaN. Bail out here
+% with a single whole-trial blink event instead of feeding non-finite
+% data into sgfilter/filtfilt downstream.
+if ~all(isfinite(pos(:)))
+    is_saccade = false(1, size(pos, 2));
+    is_drift   = false(1, size(pos, 2));
+    em = table( ...
+        1, size(pos, 2), "blink", {struct()}, ...
+        'VariableNames', ["start_idx", "end_idx", "event", "info"]);
+    return;
 end
 
 % Position filtered

@@ -13,6 +13,10 @@ classdef EMTagApp < matlab.apps.AppBase
         Menu                    matlab.ui.container.Menu
         Slider                  matlab.ui.control.Slider
         ShortcutsLabel          matlab.ui.control.Label
+        ButtonGrid              matlab.ui.container.GridLayout
+        DoneButton              matlab.ui.control.Button
+        QuitButton              matlab.ui.control.Button
+        CancelButton            matlab.ui.control.Button
     end
 
     % Plot Handles
@@ -42,6 +46,11 @@ classdef EMTagApp < matlab.apps.AppBase
         regionColors            (:,3) double = []
         alphaUnselected         double = 0.25
         alphaSelected           double = 0.4
+    end
+
+    % Session State
+    properties (Access = private)
+        appAction               string = "cancel"
     end
 
     % Interaction Modes
@@ -329,7 +338,36 @@ classdef EMTagApp < matlab.apps.AppBase
         end
 
         function handleClose(app, ~, ~)
+            % The window's own close button (X) discards the trace on
+            % screen, matching Cancel. Closing a window is not a commit.
+            app.cancelApp();
+        end
+
+        function handleDone(app, ~, ~)
+            % Done: commit the tags for this trace and hand control back to
+            % the caller, leaving the window open so Load() can repopulate
+            % it without building a new figure.
             app.regionTags = app.getCurrentTags();
+            app.appAction = "done";
+            uiresume(app.UIFigure);
+        end
+
+        function quitApp(app)
+            % Quit: commit the tags for this trace, hand control back, and
+            % close the window for good.
+            app.regionTags = app.getCurrentTags();
+            app.appAction = "quit";
+            uiresume(app.UIFigure);
+            delete(app.UIFigure);
+        end
+
+        function cancelApp(app)
+            % Cancel: close the window and discard the trace on screen.
+            % GetTags returns an empty event table, so a caller that saves
+            % unconditionally stores nothing for this trace. Traces already
+            % committed via Done are unaffected.
+            app.regionTags = app.emptyEventTable();
+            app.appAction = "cancel";
             uiresume(app.UIFigure);
             delete(app.UIFigure);
         end
@@ -453,8 +491,12 @@ classdef EMTagApp < matlab.apps.AppBase
         end
 
         function tags = getCurrentTags(app)
-            % Returns an event table matching detect_ems' output schema:
-            %   start_idx | end_idx | event (string) | info (cell)
+            % Returns an event table:
+            %   start_idx | end_idx | event (string)
+            % Merges touching same-type regions first, so tags read out at
+            % Done/Quit are consolidated even if the user never pressed 'm'
+            % or triggered a merge via backspace.
+            app.mergeAdjacentRegions();
             regions = findobj(app.UIAxes.Children, 'type', 'constantregion');
             if isempty(regions)
                 tags = app.emptyEventTable();
@@ -464,23 +506,21 @@ classdef EMTagApp < matlab.apps.AppBase
             start_idx = zeros(n, 1);
             end_idx = zeros(n, 1);
             event = strings(n, 1);
-            info = cell(n, 1);
             for i = 1:n
                 bounds = sort(regions(i).Value);
                 start_idx(i) = bounds(1);
                 end_idx(i) = bounds(2);
                 event(i) = app.eyeMovementTypes(regions(i).UserData.typeIndex);
-                info{i} = struct();
             end
-            tags = table(start_idx, end_idx, event, info, ...
-                'VariableNames', ["start_idx", "end_idx", "event", "info"]);
+            tags = table(start_idx, end_idx, event, ...
+                'VariableNames', ["start_idx", "end_idx", "event"]);
             tags = sortrows(tags, "start_idx");
         end
 
         function T = emptyEventTable(~)
-            T = table('Size', [0 4], ...
-                'VariableTypes', {'double', 'double', 'string', 'cell'}, ...
-                'VariableNames', {'start_idx', 'end_idx', 'event', 'info'});
+            T = table('Size', [0 3], ...
+                'VariableTypes', {'double', 'double', 'string'}, ...
+                'VariableNames', {'start_idx', 'end_idx', 'event'});
         end
 
         function clearRegions(app)
@@ -616,6 +656,7 @@ classdef EMTagApp < matlab.apps.AppBase
 
             app.validSelectionBounds = [1, length(app.xData)];
             app.isTagged = false(1, length(app.xData));
+            isBlink = false(1, length(app.xData));
 
             T = app.regionTags;
             for i = 1:height(T)
@@ -626,7 +667,45 @@ classdef EMTagApp < matlab.apps.AppBase
                 h = app.plotRegion([T.start_idx(i), T.end_idx(i)], typeIndex);
                 h.HitTest = "off";
                 app.isTagged(T.start_idx(i):T.end_idx(i)) = true;
+                if strcmp(T.event(i), "blink")
+                    isBlink(T.start_idx(i):T.end_idx(i)) = true;
+                end
             end
+
+            app.updateYLimits(isBlink);
+        end
+
+        function updateYLimits(app, isBlink)
+            % Scale the main axes' y-range from the non-blink samples only,
+            % so a blink's pupil-loss artifact (often orders of magnitude
+            % off) doesn't swamp the visible trace. Falls back to
+            % auto-scaling if every sample is a blink.
+            visible = ~isBlink;
+            if ~any(visible)
+                app.UIAxes.YAxis(1).LimitsMode = 'auto';
+                return;
+            end
+
+            vals = [app.xData(visible), app.yData(visible)];
+            vals = vals(isfinite(vals));
+            if isempty(vals)
+                app.UIAxes.YAxis(1).LimitsMode = 'auto';
+                return;
+            end
+
+            lo = min(vals);
+            hi = max(vals);
+            if lo == hi
+                pad = max(abs(lo), 1) * 0.1;
+                lo = lo - pad;
+                hi = hi + pad;
+            else
+                pad = (hi - lo) * 0.05;
+                lo = lo - pad;
+                hi = hi + pad;
+            end
+
+            app.UIAxes.YAxis(1).Limits = [lo, hi];
         end
 
         % ========== Selection Helpers ==========
@@ -785,16 +864,18 @@ classdef EMTagApp < matlab.apps.AppBase
             %
             %   xy_deg - (2 x N) gaze position trace. Row 1 = horizontal (x),
             %            Row 2 = vertical (y). Same layout as DETECT_EMS' input.
-            %   events - Event table in DETECT_EMS' schema (columns start_idx,
-            %            end_idx, event, info) used to pre-populate the app with
-            %            detected events for manual review/correction. Defaults
-            %            to an empty table. GetTags returns the (edited) events
-            %            in this same table format.
+            %   events - Event table (columns start_idx, end_idx, event)
+            %            used to pre-populate the app with detected events
+            %            for manual review/correction. Defaults to an empty
+            %            table. GetTags returns the (edited) events in this
+            %            same format. DETECT_EMS' extra `info` column, if
+            %            present, is ignored: per-event stats derive from
+            %            the boundaries and go stale once they are edited.
             arguments
                 xy_deg  (2,:) double
-                events  table = table('Size', [0 4], ...
-                    'VariableTypes', {'double', 'double', 'string', 'cell'}, ...
-                    'VariableNames', {'start_idx', 'end_idx', 'event', 'info'})
+                events  table = table('Size', [0 3], ...
+                    'VariableTypes', {'double', 'double', 'string'}, ...
+                    'VariableNames', {'start_idx', 'end_idx', 'event'})
             end
             app.xData = xy_deg(1,:);
             app.yData = xy_deg(2,:);
@@ -803,7 +884,7 @@ classdef EMTagApp < matlab.apps.AppBase
             app.UIFigure = uifigure("Name", "EM Tag App", "Position", [0 0 1280 720]);
             gridLayout = uigridlayout(app.UIFigure);
             app.GridMain = gridLayout;
-            gridLayout.RowHeight = {22, '1x', 'fit', '0.6x'};
+            gridLayout.RowHeight = {22, '1x', 'fit', '0.6x', 68};
             gridLayout.ColumnWidth = {220, '1x'};
             app.UIFigure.WindowScrollWheelFcn = @(src, evt) app.handleScroll(src, evt);
 
@@ -856,6 +937,30 @@ classdef EMTagApp < matlab.apps.AppBase
                 "VerticalAlignment", "top");
             app.ShortcutsLabel.Layout.Row = [3 4];
             app.ShortcutsLabel.Layout.Column = 1;
+
+            app.ButtonGrid = uigridlayout(gridLayout, [1 3]);
+            app.ButtonGrid.Layout.Row = 5;
+            app.ButtonGrid.Layout.Column = 1;
+            app.ButtonGrid.ColumnWidth = {'1x', '1x', '1x'};
+            app.ButtonGrid.Padding = [0 0 0 0];
+
+            app.DoneButton = uibutton(app.ButtonGrid, "push", ...
+                "Text", "Done", ...
+                "ButtonPushedFcn", @(src, evt) app.handleDone(src, evt));
+            app.DoneButton.Layout.Row = 1;
+            app.DoneButton.Layout.Column = 1;
+
+            app.QuitButton = uibutton(app.ButtonGrid, "push", ...
+                "Text", "Quit", ...
+                "ButtonPushedFcn", @(src, evt) app.quitApp());
+            app.QuitButton.Layout.Row = 1;
+            app.QuitButton.Layout.Column = 2;
+
+            app.CancelButton = uibutton(app.ButtonGrid, "push", ...
+                "Text", "Cancel", ...
+                "ButtonPushedFcn", @(src, evt) app.cancelApp());
+            app.CancelButton.Layout.Row = 1;
+            app.CancelButton.Layout.Column = 3;
 
             % Main axes
             app.UIAxes = uiaxes(gridLayout);
@@ -924,15 +1029,81 @@ classdef EMTagApp < matlab.apps.AppBase
         end
 
         function tags = GetTags(app)
+            % Events for the trace that was on screen when the app last
+            % handed control back. Empty after Cancel.
             tags = app.regionTags;
         end
 
+        function tf = IsOpen(app)
+            % True while the window is still up and ready for another
+            % Load(). False once Quit or Cancel closed it, which is the
+            % signal for a caller's loop to stop.
+            tf = isvalid(app.UIFigure);
+        end
+
+        function action = GetAction(app)
+            % "done"   - Done pressed. Tags committed, window still open.
+            % "quit"   - Quit pressed. Tags committed, window closed.
+            % "cancel" - Cancel pressed or window closed via its X button.
+            %            Tags discarded (GetTags returns empty), window
+            %            closed.
+            % Callers that only need to know whether to keep going can use
+            % IsOpen() and save GetTags() unconditionally.
+            action = app.appAction;
+        end
+
         function Wait(app)
-            waitfor(app.UIFigure)
+            % uiwait/uiresume, not waitfor(app.UIFigure): Done must be able
+            % to release the caller without destroying the figure, so the
+            % next Load() can repopulate the same window.
+            uiwait(app.UIFigure);
+        end
+
+        function Load(app, xy_deg, events)
+            % Load  Repopulate the open app with a new trace, without
+            % closing and reopening the window.
+            %
+            %   app.Load(xy_deg)
+            %   app.Load(xy_deg, events)
+            %
+            % Same arguments as the constructor. Check IsOpen() first:
+            % Quit and Cancel both close the window, and loading into a
+            % closed window is an error.
+            arguments
+                app
+                xy_deg  (2,:) double
+                events  table = table('Size', [0 3], ...
+                    'VariableTypes', {'double', 'double', 'string'}, ...
+                    'VariableNames', {'start_idx', 'end_idx', 'event'})
+            end
+
+            if ~app.IsOpen()
+                error('EMTagApp:Load:WindowClosed', ...
+                    'Cannot Load into a closed EMTagApp window.');
+            end
+
+            app.clearRegions();
+            app.currentSelectedRegion = matlab.graphics.chart.decoration.ConstantRegion.empty;
+            app.selectedRegions = matlab.graphics.chart.decoration.ConstantRegion.empty;
+            app.hasFirstPointSelected = false;
+
+            app.xData = xy_deg(1,:);
+            app.yData = xy_deg(2,:);
+            app.regionTags = events;
+
+            app.plotCurrentTrace();
+            app.mergeAdjacentRegions();
+
+            app.Slider.Value = 0;
+            app.UIAxes.XAxis.Limits = [1, length(app.xData)];
+
+            app.setMode('tag');
         end
 
         function delete(app)
-            delete(app.UIFigure);
+            if isvalid(app.UIFigure)
+                delete(app.UIFigure);
+            end
         end
     end
 end
